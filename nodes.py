@@ -1,4 +1,5 @@
 # (c) City96 || Apache-2.0 (apache.org/licenses/LICENSE-2.0)
+import sys
 import torch
 import logging
 import inspect
@@ -16,7 +17,7 @@ import comfy.model_management
 import folder_paths
 
 from .core.ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram, resolve_use_triton, get_ggml_ops, _is_ggml_qt, _fused_ggml_gemv, QuantizedTensor
-from .core.loader import gguf_sd_loader, gguf_clip_loader
+from .core.loader import gguf_sd_loader, gguf_clip_loader, TTS_ARCH_LIST
 from .core.kv_cache import apply_clip_kv_cache_dtype
 from .kernels.dequant import is_quantized, is_torch_compatible
 
@@ -451,14 +452,61 @@ def _patch_te_compute_dtype(cond_stage_model, te_dtype):
         tr.forward = _make_tr_fwd(orig_tr_fwd, target_dtype)
 
 
+def _resolve_tts_clip_loader():
+    """Return deduplicated ComfyUI-TTS `load_tts_clip_from_sd` hook(s) if ComfyUI-TTS is loaded."""
+    seen = set()
+    hooks = []
+    for mod in list(sys.modules.values()):
+        fn = getattr(mod, "load_tts_clip_from_sd", None)
+        if callable(fn) and id(fn) not in seen:
+            seen.add(id(fn))
+            hooks.append(fn)
+    return hooks
+
+
+def _load_tts_clip(arch, sd, metadata, model_options):
+    """Load a recognized TTS GGUF CLIP via ComfyUI-TTS, or raise a clear error if unavailable."""
+    hooks = _resolve_tts_clip_loader()
+    if not hooks:
+        raise RuntimeError(
+            f"ComfyUI-GGUF: '{arch}' GGUF requires the ComfyUI-TTS custom node pack to be installed and enabled."
+        )
+    for fn in hooks:
+        clip = fn(sd, metadata=metadata, model_options=model_options)
+        if clip is not None:
+            return clip
+    raise RuntimeError(
+        f"ComfyUI-GGUF: Installed ComfyUI-TTS did not recognize '{arch}' GGUF state dict. "
+        f"Update ComfyUI-TTS or verify the GGUF file."
+    )
+
+
+def _align_ggml_qt_dtype(sd, target_dtype):
+    """Align QuantizedTensor(GGMLLayout) orig_dtype to a model's compute dtype so
+    CastBiasWeightContext keeps weights quantized for fused GEMV."""
+    if QuantizedTensor is None or target_dtype is None:
+        return sd
+    out = {}
+    for k, v in sd.items():
+        if _is_ggml_qt(v) and v.dtype != target_dtype:
+            new_params = dataclasses.replace(v._params, orig_dtype=target_dtype)
+            out[k] = QuantizedTensor(v._qdata, "GGMLLayout", new_params)
+        else:
+            out[k] = v
+    return out
+
+
 class CLIPLoaderGGUF:
     @classmethod
     def INPUT_TYPES(s):
         base = nodes.CLIPLoader.INPUT_TYPES()
+        clip_types = list(base["required"]["type"][0])
+        if "qwen3_tts" not in clip_types:
+            clip_types.append("qwen3_tts")
         return {
             "required": {
                 "clip_name": (s.get_filename_list(),),
-                "type": base["required"]["type"],
+                "type": (clip_types,),
             },
             "optional": {
                 "mmproj": (s.get_mmproj_filename_list(), {"default": "auto"}),
@@ -485,32 +533,52 @@ class CLIPLoaderGGUF:
         mmproj_files = [f for f in gguf_files if "mmproj" in f.lower()]
         return ["auto", "none"] + mmproj_files
 
-    def load_data(self, ckpt_paths, mmproj_path=None, dequant_backend="auto"):
+    def load_data(self, ckpt_paths, mmproj_path=None, dequant_backend="auto", return_extras=False):
         use_dynamic = can_use_dynamic_vram()
         use_triton = resolve_use_triton(dequant_backend)
         default_dtype = comfy.model_management.text_encoder_dtype() if use_dynamic else None
         clip_data = []
+        extras = []
         for p in ckpt_paths:
             if p.endswith(".gguf"):
-                sd = gguf_clip_loader(p, mmproj_path=mmproj_path)
+                sd, extra = gguf_clip_loader(p, mmproj_path=mmproj_path, return_extra=True)
                 if use_dynamic:
                     sd = convert_sd_for_dynamic_vram(sd, default_dtype=default_dtype, use_triton=use_triton)
+                extras.append(extra)
             else:
                 sd = comfy.utils.load_torch_file(p, safe_load=True)
                 if "scaled_fp8" in sd: # NOTE: Scaled FP8 would require different custom ops, but only one can be active
                     raise NotImplementedError(f"Mixing scaled FP8 with GGUF is not supported! Use regular CLIP loader or switch model(s)\n({p})")
+                extras.append({})
             clip_data.append(sd)
+        if return_extras:
+            return clip_data, extras
         return clip_data
 
-    def load_patcher(self, clip_paths, clip_type, clip_data, dequant_backend="auto", te_dtype="default"):
+    def load_patcher(self, clip_paths, clip_type, clip_data, dequant_backend="auto", te_dtype="default", extras=None, mmproj_path=None):
         use_triton = resolve_use_triton(dequant_backend)
+        model_options = {
+            "custom_operations": get_ggml_ops(use_triton),
+            "initial_device": comfy.model_management.text_encoder_offload_device(),
+        }
+        arch = extras[0].get("arch_str") if (extras and len(extras) == 1) else None
+        if len(clip_data) == 1 and arch in TTS_ARCH_LIST:
+            if te_dtype not in ("default", None):
+                logging.warning("ComfyUI-GGUF: te_dtype=%r is ignored for TTS architecture %r (uses model-native compute dtype).", te_dtype, arch)
+            if mmproj_path not in ("auto", "none", None):
+                logging.warning("ComfyUI-GGUF: mmproj=%r is ignored for TTS architecture %r.", mmproj_path, arch)
+            dev = comfy.model_management.text_encoder_device()
+            tts_dt = torch.bfloat16 if comfy.model_management.should_use_bf16(dev) else torch.float32
+            tts_sd = _align_ggml_qt_dtype(clip_data[0], tts_dt)
+            tts_clip = _load_tts_clip(arch, tts_sd, extras[0].get("metadata"), model_options)
+            if not (can_use_dynamic_vram() and getattr(tts_clip.patcher, "is_dynamic", lambda: False)()):
+                tts_clip.patcher = GGUFModelPatcher.clone(tts_clip.patcher)
+            return tts_clip
+
         clip = comfy.sd.load_text_encoder_state_dicts(
             clip_type = clip_type,
             state_dicts = clip_data,
-            model_options = {
-                "custom_operations": get_ggml_ops(use_triton),
-                "initial_device": comfy.model_management.text_encoder_offload_device()
-            },
+            model_options = model_options,
             embedding_directory = folder_paths.get_folder_paths("embeddings"),
         )
         if can_use_dynamic_vram() and getattr(clip.patcher, "is_dynamic", lambda: False)():
@@ -527,7 +595,8 @@ class CLIPLoaderGGUF:
         clip_path = folder_paths.get_full_path("clip", clip_name)
         mmproj_path = mmproj if mmproj in ("auto", "none", None) else folder_paths.get_full_path("clip", mmproj)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        return (self.load_patcher([clip_path], clip_type, self.load_data([clip_path], mmproj_path=mmproj_path, dequant_backend=dequant_backend), dequant_backend=dequant_backend, te_dtype=te_dtype),)
+        clip_data, extras = self.load_data([clip_path], mmproj_path=mmproj_path, dequant_backend=dequant_backend, return_extras=True)
+        return (self.load_patcher([clip_path], clip_type, clip_data, dequant_backend=dequant_backend, te_dtype=te_dtype, extras=extras, mmproj_path=mmproj_path),)
 
 class DualCLIPLoaderGGUF(CLIPLoaderGGUF):
     @classmethod
