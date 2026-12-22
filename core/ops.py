@@ -7,7 +7,7 @@ import logging
 import comfy.ops
 import comfy.lora
 import comfy.model_management
-from ..kernels.dequant import dequantize_tensor, dequantize, dequantize_functions, is_quantized, is_torch_compatible, TRITON_AVAILABLE, _TRITON_DEQUANT_FUNCTIONS
+from ..kernels.dequant import dequantize_tensor, dequantize, dequantize_functions, is_quantized, TRITON_AVAILABLE, _TRITON_DEQUANT_FUNCTIONS
 from ..kernels.triton_dequant import fused_ggml_gemv_triton
 from ..kernels.cuda_gemv import fused_ggml_gemv_cuda
 
@@ -222,39 +222,6 @@ def convert_sd_for_dynamic_vram(sd, default_dtype=torch.float16, use_triton=True
             out[k] = v
     return out
 
-def chained_hasattr(obj, chained_attr):
-    probe = obj
-    for attr in chained_attr.split('.'):
-        if hasattr(probe, attr):
-            probe = getattr(probe, attr)
-        else:
-            return False
-    return True
-
-# A bakcward and forward compatible way to get `torch.compiler.disable`.
-def get_torch_compiler_disable_decorator():
-    def dummy_decorator(*args, **kwargs):
-        def noop(x):
-            return x
-        return noop
-
-    from packaging import version
-
-    if not chained_hasattr(torch, "compiler.disable"):
-        logging.info("ComfyUI-GGUF: Torch too old for torch.compile - bypassing")
-        return dummy_decorator # torch too old
-    elif version.parse(torch.__version__) >= version.parse("2.8"):
-        logging.info("ComfyUI-GGUF: Allowing full torch compile")
-        return dummy_decorator # torch compile works
-    if chained_hasattr(torch, "_dynamo.config.nontraceable_tensor_subclasses"):
-        logging.info("ComfyUI-GGUF: Allowing full torch compile (nightly)")
-        return dummy_decorator # torch compile works, nightly before 2.8 release
-    else:
-        logging.info("ComfyUI-GGUF: Partial torch compile only, consider updating pytorch")
-        return torch.compiler.disable
-
-torch_compiler_disable = get_torch_compiler_disable_decorator()
-
 class GGMLTensor(torch.Tensor):
     """
     Main tensor-like class for storing quantized weights
@@ -380,12 +347,6 @@ class GGMLLayer(torch.nn.Module):
             temp = torch.empty(*shape, device=torch.device("meta"), dtype=dtype)
             destination[prefix + "temp.weight"] = temp
 
-        return
-        # This would return the dequantized state dict
-        destination[prefix + "weight"] = self.get_weight(self.weight)
-        if bias is not None:
-            destination[prefix + "bias"] = self.get_weight(self.bias)
-
     def get_weight(self, tensor, dtype):
         if tensor is None:
             return
@@ -413,7 +374,6 @@ class GGMLLayer(torch.nn.Module):
                 weight = comfy.lora.calculate_weight(patch_list, weight, key, patch_dtype)
         return weight
 
-    @torch_compiler_disable()
     def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None):
         if input is not None:
             if dtype is None:
