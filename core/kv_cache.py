@@ -1,15 +1,25 @@
-"""INT8 KVCacheModel support for Llama2-based GGUF text encoders.
+"""INT8 KV cache support for GGUF text encoders (branch-local per CLIP).
 
-Patches ComfyUI's Llama2_ / LlamaAttention instances (per-model, no core edits)
-so general LLMs (Qwen3, Qwen3-VL, Qwen2.5, Llama 3, Mistral 3) get:
-  1. Dynamic VRAM KVCacheModel management (like Qwen 3.5 / Gemma 4).
-  2. Symmetric per-token per-head INT8 KV cache (~51% of BF16 VRAM) with
-     CUDA-graphable Triton FlashDecoding for head_dim in (64, 128, 256).
+Installs one-time, opt-in hooks on ComfyUI's Llama2_ / LlamaAttention (and
+Qwen 3.5's `kv_cache_type`) without core edits. The active KV cache dtype is
+scoped via ContextVar inside a per-CLIP `generate()` wrapper so parallel
+branches from the same CLIPLoaderGGUF stay completely isolated and
+CLIPTextEncode (which never calls `generate()`) remains 100% untouched.
+
+For Llama2-based LLMs (Qwen3, Qwen3-VL, Qwen2.5, Llama 3, Mistral 3):
+  1. Small fresh single-turn caches (<= 1024 tokens and <= 96 MiB, no external
+     `state`) allocate plain GPU-resident GGUFInt8KVCache tensors to avoid
+     per-call KVCacheModel Dynamic VRAM staging overhead (~0.35 s).
+  2. Larger caches or stateful multi-turn calls wrap GGUFInt8KVCache in
+     ComfyUI's KVCacheModel for Dynamic VRAM paging and state persistence.
+  3. Symmetric per-token per-head INT8 KV (~51% of BF16 VRAM) with
+     CUDA-graphable GQA-grouped Tensor Core Split-K FlashDecoding.
 
 NOTE: This patches ComfyUI core Llama2_ / LlamaAttention behavior per loaded
 GGUF CLIP instance. Revisit or remove if ComfyUI core extends Int8FixedKVCache
 and KVCacheModel to Llama2_ / head_dim=128 in the future.
 """
+import contextvars
 from dataclasses import dataclass
 import torch
 
@@ -21,18 +31,28 @@ from ..kernels.int8_kv import (
     int8_flash_decode,
 )
 
+# Call-scoped active KV cache mode (prevents leaking across cloned CLIP branches).
+_ACTIVE_KV_DTYPE = contextvars.ContextVar("_gguf_kv_cache_dtype", default="default")
+_ACTIVE_KV_EPHEMERAL = contextvars.ContextVar("_gguf_kv_cache_ephemeral", default=False)
+
+# Thresholds for bypassing KVCacheModel staging on fresh single-turn calls.
+_PLAIN_INT8_KV_MAX_CAP = 1024
+_PLAIN_INT8_KV_MAX_BYTES = 96 * 1024 * 1024
+
 
 @dataclass
 class GGUFInt8KVCache(FixedKV):
     """FixedKV subclass storing INT8 keys/values + FP16 per-token-head scales.
 
-    Registered with ComfyUI's KVCacheModel via state_tensors() so Dynamic VRAM
-    stages and manages the KV cache identically to Qwen 3.5 / Gemma 4.
+    Works both as a plain GPU-resident list (for small fresh single-turn calls)
+    and registered with ComfyUI's KVCacheModel via state_tensors() for Dynamic
+    VRAM staging and stateful multi-turn persistence.
     """
     key_scale: torch.Tensor = None
     value_scale: torch.Tensor = None
     pad_offset: torch.Tensor = None
     is_first_layer: bool = False
+    has_padding: bool = False
 
     def state_tensors(self):
         return {
@@ -41,6 +61,21 @@ class GGUFInt8KVCache(FixedKV):
             "key_scale": (self, "key_scale"),
             "value_scale": (self, "value_scale"),
         }
+
+    def checkpoint_state(self):
+        state = {"index": self.index, "has_padding": self.has_padding}
+        if self.is_first_layer and self.pad_offset is not None:
+            state["pad_offset"] = self.pad_offset.tolist()
+        return state
+
+    def restore_state(self, state):
+        self.index = state["index"]
+        self.has_padding = bool(state.get("has_padding", False))
+        saved_pad = state.get("pad_offset")
+        if self.is_first_layer and saved_pad is not None and self.pad_offset is not None:
+            self.pad_offset.copy_(torch.tensor(saved_pad, device=self.pad_offset.device, dtype=self.pad_offset.dtype))
+            self.seqlen.fill_(self.index)
+            self.seqlen.sub_(self.pad_offset)
 
     def prepare(self, num_tokens):
         # NOTE: Llama2_.forward calls `past_kv.prepare(seq_len)` on every layer
@@ -127,6 +162,7 @@ def _patch_llama_attention_for_int8_kv(attn):
         if past_key_value.index == 0:
             if attention_mask is None or attention_mask.ndim < 4:
                 xk_write, xv_write = xk_bshd, xv_bshd
+                past_key_value.has_padding = False
             else:
                 valid = attention_mask[:, 0, -1, -seq_length:] == 0
                 indices = torch.arange(seq_length, device=xk_bshd.device).expand(batch_size, -1)
@@ -134,10 +170,11 @@ def _patch_llama_attention_for_int8_kv(attn):
                 indices = indices.view(batch_size, seq_length, 1, 1).expand_as(xk_bshd)
                 xk_write = xk_bshd.gather(1, indices)
                 xv_write = xv_bshd.gather(1, indices)
+                valid_lens = valid.sum(dim=1)
                 if past_key_value.is_first_layer:
-                    valid_lens = valid.sum(dim=1)
                     past_key_value.pad_offset.copy_(seq_length - valid_lens)
                     past_key_value.seqlen.copy_(valid_lens)
+                past_key_value.has_padding = bool((valid_lens != seq_length).any().item())
 
             int8_kv_write_prefill(
                 xk_write, xv_write,
@@ -148,8 +185,19 @@ def _patch_llama_attention_for_int8_kv(attn):
             output = optimized_attention(xq, xk, xv, attn.num_heads, mask=attention_mask, skip_reshape=True, **gqa_kwargs)
             return attn.o_proj(output), past_key_value
 
-        # Multi-turn continuation prefill (index > 0, seq_length > 1): append into
-        # cache slice [index : index + seq_length] and attend dequantized prefix + new tokens.
+        # Multi-turn continuation prefill (index > 0, seq_length > 1): reject padded
+        # continuation rather than silently writing into / attending stale slots.
+        has_new_pad = (
+            attention_mask is not None
+            and attention_mask.ndim >= 4
+            and bool((attention_mask[:, 0, -1, -seq_length:] != 0).any().item())
+        )
+        if past_key_value.has_padding or has_new_pad:
+            raise NotImplementedError(
+                "ComfyUI-GGUF: Padded batched multi-turn continuation is not supported with "
+                "GGUF KV Cache (int8). Use dtype='default' (BF16) for padded multi-turn batches."
+            )
+
         start = past_key_value.index
         end = start + seq_length
         int8_kv_write_prefill(
@@ -161,20 +209,21 @@ def _patch_llama_attention_for_int8_kv(attn):
         v_prefix = (past_key_value.value[:, :start].to(xq.dtype) * past_key_value.value_scale[:, :start].to(xq.dtype).unsqueeze(-1)).transpose(1, 2)
         xk_full = torch.cat((k_prefix, xk), dim=2)
         xv_full = torch.cat((v_prefix, xv), dim=2)
+        mask_cont = attention_mask
+        if mask_cont is not None and mask_cont.ndim >= 2 and mask_cont.shape[-2] == end and seq_length < end:
+            mask_cont = mask_cont[..., -seq_length:, :]
         gqa_kwargs = {"enable_gqa": True} if attn.num_heads != attn.num_kv_heads else {}
-        output = optimized_attention(xq, xk_full, xv_full, attn.num_heads, mask=attention_mask, skip_reshape=True, **gqa_kwargs)
+        output = optimized_attention(xq, xk_full, xv_full, attn.num_heads, mask=mask_cont, skip_reshape=True, **gqa_kwargs)
         return attn.o_proj(output), past_key_value
 
     attn.forward = _int8_kv_forward
 
 
-def patch_llama_int8_kv_cache(cond_stage_model, enabled=True):
-    """Enable or disable INT8 KVCacheModel on Llama2_-based GGUF text encoders.
+def _install_llama_int8_kv_hooks(cond_stage_model):
+    """Install one-time, ContextVar-gated INT8 KV hooks on Llama2_-based encoders.
 
-    Idempotent: patching a model multiple times only toggles the enabled flag
-    without double-wrapping methods. Skips models that already use their own
-    KVCacheModel (e.g. Qwen 3.5, Gemma 4), sliding-window models (Gemma 2/3),
-    and unsupported head dimensions.
+    Hooks stay dormant whenever `_ACTIVE_KV_DTYPE.get() != 'int8'`, so other
+    CLIP branches sharing the same `cond_stage_model` remain 100% unaffected.
     """
     import comfy.model_state
     import comfy.model_management
@@ -197,31 +246,27 @@ def patch_llama_int8_kv_cache(cond_stage_model, enabled=True):
             continue
         if cfg.head_dim not in (64, 128, 256):
             continue
+        if cfg.num_attention_heads % cfg.num_key_value_heads != 0:
+            continue
         # Skip if outer model already overrides init_kv_cache (e.g. Qwen35_, Gemma4Base).
         if hasattr(m, "init_kv_cache") and m.init_kv_cache.__func__ is not BaseGenerate.init_kv_cache:
             continue
-
         if getattr(inner, "_gguf_int8_kv_patched", False):
-            inner._gguf_int8_kv_enabled = enabled
-            continue
-
-        if not enabled:
             continue
 
         inner._gguf_int8_kv_patched = True
-        inner._gguf_int8_kv_enabled = True
 
         # NOTE: SDClipModel.generate() stores `self.model_state` via set_clip_options()
         # but does not pass `model_state=` to `self.transformer.generate()` for Llama2_-based
         # encoders (only Qwen35 / Gemma4 subclasses forward it). Forward it here so
-        # BaseGenerate.generate() can load KVCacheModel through Dynamic VRAM.
+        # BaseGenerate.generate() can load KVCacheModel through Dynamic VRAM when needed.
         if hasattr(m, "generate"):
             orig_generate = m.generate
             owner = owner_by_transformer.get(id(m))
 
-            def _make_state_forwarding_generate(fallback_fn, clip_owner, model_inner):
+            def _make_state_forwarding_generate(fallback_fn, clip_owner):
                 def _generate_with_state(*args, **kwargs):
-                    if getattr(model_inner, "_gguf_int8_kv_enabled", False) and kwargs.get("model_state") is None:
+                    if _ACTIVE_KV_DTYPE.get() == "int8" and kwargs.get("model_state") is None:
                         st = getattr(clip_owner, "model_state", None) if clip_owner is not None else None
                         if st is None:
                             st = comfy.model_state.ModelState()
@@ -230,31 +275,65 @@ def patch_llama_int8_kv_cache(cond_stage_model, enabled=True):
                     return fallback_fn(*args, **kwargs)
                 return _generate_with_state
 
-            m.generate = _make_state_forwarding_generate(orig_generate, owner, inner)
+            m.generate = _make_state_forwarding_generate(orig_generate, owner)
+
+        if hasattr(m, "cache_capacity"):
+            orig_cache_capacity = m.cache_capacity
+
+            def _make_stateful_cache_capacity(fallback_fn):
+                def _cache_capacity(needed, state):
+                    # Mirror Qwen35_.cache_capacity for stateful multi-turn calls so
+                    # ModelState.load sees fixed tensor geometry across turns.
+                    if _ACTIVE_KV_DTYPE.get() == "int8" and not _ACTIVE_KV_EPHEMERAL.get():
+                        capacity = state.get("capacity", (needed + 4095) // 4096 * 4096)
+                        if needed > capacity:
+                            raise ValueError(f"The saved cache holds {capacity} tokens but this generation needs {needed}")
+                        return capacity
+                    return fallback_fn(needed, state)
+                return _cache_capacity
+
+            m.cache_capacity = _make_stateful_cache_capacity(orig_cache_capacity)
 
         orig_init_kv_cache = inner.init_kv_cache
 
         def _make_int8_init_kv_cache(model_inner, fallback_fn):
             def _int8_init_kv_cache(batch, capacity, device, dtype):
                 if not (
-                    getattr(model_inner, "_gguf_int8_kv_enabled", False)
+                    _ACTIVE_KV_DTYPE.get() == "int8"
                     and model_inner.fixed_kv
-                    and int8_kv_available(device)
+                    and int8_kv_available(device, dtype)
                 ):
                     return fallback_fn(batch, capacity, device, dtype)
-                # Shared GPU position/seqlen/pad_offset counters (same pattern as FixedKV).
+
+                ephemeral = _ACTIVE_KV_EPHEMERAL.get()
+                # Batched stateful multi-turn calls fall back to native BF16 FixedKV
+                # so padded batched continuation cannot hit uninitialized slots.
+                if batch > 1 and not ephemeral:
+                    return fallback_fn(batch, capacity, device, dtype)
+
                 pos = torch.empty((batch,), device=device, dtype=torch.int64)
                 seqlen = torch.zeros((batch,), device=device, dtype=torch.int32)
                 pad_offset = torch.zeros((batch,), device=device, dtype=torch.int32)
                 c = model_inner.config
+
+                # Plain GPU-resident caches for small fresh single-turn calls skip
+                # KVCacheModel Dynamic VRAM staging (~0.35 s per generate() call).
+                kv_bytes = c.num_hidden_layers * batch * capacity * c.num_key_value_heads * (2 * c.head_dim + 4)
+                use_plain_device = (
+                    ephemeral
+                    and capacity <= _PLAIN_INT8_KV_MAX_CAP
+                    and kv_bytes <= _PLAIN_INT8_KV_MAX_BYTES
+                )
+                tensor_device = device if use_plain_device else "meta"
+
                 caches = []
                 for layer_idx in range(c.num_hidden_layers):
-                    key = torch.empty((batch, capacity, c.num_key_value_heads, c.head_dim), device="meta", dtype=torch.int8)
-                    val = torch.empty((batch, capacity, c.num_key_value_heads, c.head_dim), device="meta", dtype=torch.int8)
-                    ks = torch.empty((batch, capacity, c.num_key_value_heads), device="meta", dtype=torch.float16)
-                    vs = torch.empty((batch, capacity, c.num_key_value_heads), device="meta", dtype=torch.float16)
+                    key = torch.empty((batch, capacity, c.num_key_value_heads, c.head_dim), device=tensor_device, dtype=torch.int8)
+                    val = torch.empty((batch, capacity, c.num_key_value_heads, c.head_dim), device=tensor_device, dtype=torch.int8)
+                    ks = torch.empty((batch, capacity, c.num_key_value_heads), device=tensor_device, dtype=torch.float16)
+                    vs = torch.empty((batch, capacity, c.num_key_value_heads), device=tensor_device, dtype=torch.float16)
                     caches.append(GGUFInt8KVCache(key, val, 0, pos, seqlen, ks, vs, pad_offset, is_first_layer=(layer_idx == 0)))
-                return KVCacheModel(caches)
+                return caches if use_plain_device else KVCacheModel(caches)
             return _int8_init_kv_cache
 
         inner.init_kv_cache = _make_int8_init_kv_cache(inner, orig_init_kv_cache)
@@ -263,42 +342,22 @@ def patch_llama_int8_kv_cache(cond_stage_model, enabled=True):
                 _patch_llama_attention_for_int8_kv(layer.self_attn)
 
 
-def set_clip_kv_cache_dtype(cond_stage_model, dtype="default"):
-    """Configure KV cache dtype on a loaded CLIP text encoder (`default` or `int8`).
-
-    - `default`: no-op (or cleanly restores original behavior if previously set to `int8`).
-    - `int8`:
-      * Llama2_-based LLMs (Qwen3, Qwen3-VL, Qwen2.5, Llama 3, Mistral 3): enables our
-        custom INT8 KVCacheModel + Triton FlashDecoding.
-      * Models with native ComfyUI Int8FixedKVCache (Qwen 3.5): patches
-        `kv_cache_type()` directly without requiring `--use-ck-attention`
-        (leaving CLIPTextEncode untouched).
-    """
-    enable_int8 = (dtype == "int8")
-    patch_llama_int8_kv_cache(cond_stage_model, enabled=enable_int8)
-
-    # Also support models with ComfyUI's native kv_cache_type() (e.g. Qwen 3.5).
-    # Patch kv_cache_type() directly rather than comfy_attention.method so
-    # CLIPTextEncode (which never calls kv_cache_type) stays 100% no-op.
+def _install_qwen35_int8_kv_hooks(cond_stage_model):
+    """Install one-time, ContextVar-gated hook on models exposing native `kv_cache_type()`
+    (e.g. Qwen 3.5) without touching `comfy_attention.method` or CLIPTextEncode."""
     from comfy.text_encoders.llama import Int8FixedKVCache
     from comfy_kitchen.int8_decode import is_available as int8_decode_is_available
 
     for m in cond_stage_model.modules():
-        if not hasattr(m, "kv_cache_type"):
-            continue
-        if getattr(m, "_gguf_qwen35_kv_patched", False):
-            m._gguf_qwen35_kv_int8 = enable_int8
-            continue
-        if not enable_int8:
+        if not hasattr(m, "kv_cache_type") or getattr(m, "_gguf_qwen35_kv_patched", False):
             continue
         m._gguf_qwen35_kv_patched = True
-        m._gguf_qwen35_kv_int8 = True
         orig_kv_cache_type = m.kv_cache_type
 
         def _make_kv_cache_type(mod, fallback_fn):
             def _kv_cache_type(device, dt):
                 if (
-                    getattr(mod, "_gguf_qwen35_kv_int8", False)
+                    _ACTIVE_KV_DTYPE.get() == "int8"
                     and dt == torch.bfloat16
                     and getattr(mod, "head_dim", None) == 256
                     and int8_decode_is_available(device)
@@ -308,3 +367,54 @@ def set_clip_kv_cache_dtype(cond_stage_model, dtype="default"):
             return _kv_cache_type
 
         m.kv_cache_type = _make_kv_cache_type(m, orig_kv_cache_type)
+
+
+def _bind_clip_kv_cache_dtype(clip_obj, dtype):
+    """Attach branch-local `generate()` and `clone()` wrappers onto a CLIP instance."""
+    base_generate = getattr(clip_obj, "_gguf_kv_base_generate", clip_obj.generate)
+    base_clone = getattr(clip_obj, "_gguf_kv_base_clone", clip_obj.clone)
+    clip_obj._gguf_kv_base_generate = base_generate
+    clip_obj._gguf_kv_base_clone = base_clone
+    clip_obj._gguf_kv_cache_dtype = dtype
+
+    def _kv_generate(*args, **kwargs):
+        # CLIP.generate(..., state=None) has `state` as keyword or positional index 11.
+        ext_state = kwargs.get("state", args[11] if len(args) > 11 else None)
+        tok_dt = _ACTIVE_KV_DTYPE.set(dtype)
+        tok_ep = _ACTIVE_KV_EPHEMERAL.set(ext_state is None)
+        try:
+            return base_generate(*args, **kwargs)
+        finally:
+            _ACTIVE_KV_EPHEMERAL.reset(tok_ep)
+            _ACTIVE_KV_DTYPE.reset(tok_dt)
+
+    def _kv_clone(*args, **kwargs):
+        cloned = base_clone(*args, **kwargs)
+        if dtype != "default":
+            _bind_clip_kv_cache_dtype(cloned, dtype)
+        return cloned
+
+    clip_obj.generate = _kv_generate
+    clip_obj.clone = _kv_clone
+    return clip_obj
+
+
+def apply_clip_kv_cache_dtype(clip, dtype="default"):
+    """Return a CLIP configured with branch-local KV cache dtype (`default` or `int8`).
+
+    - `default`: pure no-op when input CLIP is already `default`; if chained after
+      an `int8` node, returns a clone scoped back to `default` without affecting
+      the upstream `int8` branch.
+    - `int8`: installs dormant one-time hooks on `cond_stage_model` and returns a
+      cloned CLIP whose `generate()` activates INT8 KV cache only for its own calls.
+    """
+    current = getattr(clip, "_gguf_kv_cache_dtype", "default")
+    if dtype == "default" and current == "default":
+        return clip
+
+    if dtype == "int8":
+        _install_llama_int8_kv_hooks(clip.cond_stage_model)
+        _install_qwen35_int8_kv_hooks(clip.cond_stage_model)
+
+    clip_out = clip.clone()
+    return _bind_clip_kv_cache_dtype(clip_out, dtype)

@@ -17,7 +17,7 @@ import folder_paths
 
 from .core.ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram, resolve_use_triton, get_ggml_ops, _is_ggml_qt, _fused_ggml_gemv, QuantizedTensor
 from .core.loader import gguf_sd_loader, gguf_clip_loader
-from .core.kv_cache import set_clip_kv_cache_dtype
+from .core.kv_cache import apply_clip_kv_cache_dtype
 from .kernels.dequant import is_quantized, is_torch_compatible
 
 def update_folder_names_and_paths(key, targets=[]):
@@ -621,13 +621,8 @@ class GGUFKVCache:
     TITLE = "GGUF KV Cache"
 
     def apply(self, clip, dtype="default"):
-        # Custom INT8 KVCacheModel patch (opt-in via this node; no-op when dtype='default').
-        if dtype == "default":
-            set_clip_kv_cache_dtype(clip.cond_stage_model, "default")
-            return (clip,)
-        clip_out = clip.clone()
-        set_clip_kv_cache_dtype(clip_out.cond_stage_model, dtype)
-        return (clip_out,)
+        # Custom INT8 KV cache patch (branch-local per CLIP; pure no-op when dtype='default').
+        return (apply_clip_kv_cache_dtype(clip, dtype),)
 
 NODE_CLASS_MAPPINGS = {
     "UnetLoaderGGUF": UnetLoaderGGUF,
