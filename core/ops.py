@@ -123,11 +123,11 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
     }
 
     def _max_fused_gemv_m(tensor, qtype=None, batched_decode=False):
-        # Inside CUDA-graphed decode scopes (e.g. batched TTS), dense BF16 weight
-        # dequantization permanently pins ~1.5 GB in the graph memory pool; stay on
-        # chunked zero-dequant fused __dp4a GEMV for any M. Eager calls stay at M<=8
-        # for CLIPTextEncode bit-for-bit parity, while TTS models opt into the measured
-        # per-qtype crossover for eager batched decode heads (e.g. CodePredictor lm_head).
+        # Inside CUDA-graphed decode scopes (assumed to contain bounded-M decode work, not
+        # long prefills), dense BF16 weight dequantization permanently pins ~1.5 GB in the
+        # graph memory pool; stay on chunked zero-dequant fused __dp4a GEMV for any M.
+        # Eager calls stay at M<=8 for CLIPTextEncode bit-for-bit parity, while TTS models
+        # opt into the RTX 3070-derived per-qtype crossover for eager batched decode heads.
         if _in_cuda_graph_decode(tensor):
             return None
         if batched_decode:
