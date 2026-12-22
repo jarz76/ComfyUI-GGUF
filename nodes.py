@@ -15,9 +15,9 @@ import comfy.model_patcher
 import comfy.model_management
 import folder_paths
 
-from .ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram, resolve_use_triton, get_ggml_ops, _is_ggml_qt, _fused_ggml_gemv, QuantizedTensor
-from .loader import gguf_sd_loader, gguf_clip_loader
-from .dequant import is_quantized, is_torch_compatible
+from .core.ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram, resolve_use_triton, get_ggml_ops, _is_ggml_qt, _fused_ggml_gemv, QuantizedTensor
+from .core.loader import gguf_sd_loader, gguf_clip_loader
+from .kernels.dequant import is_quantized, is_torch_compatible
 
 def update_folder_names_and_paths(key, targets=[]):
     # check for existing key

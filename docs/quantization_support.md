@@ -2,7 +2,7 @@
 
 Overview of which GGML quantization types are supported by each execution path in `ComfyUI-GGUF`:
 
-| Quant Type | PyTorch Dequant (`dequant.py`) | Triton Dequant (`triton_dequant.py`, `M > 8` / TE / Diffusion) | Triton GEMV (`triton_dequant.py`, `M = 1` fallback) | CUDA `__dp4a` GEMV (`cuda_gemv.py`, `M = 1..8` Text Gen / MTP) |
+| Quant Type | PyTorch Dequant (`kernels/dequant.py`) | Triton Dequant (`kernels/triton_dequant.py`, `M > 8` / TE / Diffusion) | Triton GEMV (`kernels/triton_dequant.py`, `M = 1` fallback) | CUDA `__dp4a` GEMV (`kernels/cuda_gemv.py`, `M = 1..8` Text Gen / MTP) |
 |---|:---:|:---:|:---:|:---:|
 | **`Q8_0`** | Yes | **Yes** | **Yes** | **Yes** (`M = 1..8`, single-pass) |
 | **`Q6_K`** | Yes | **Yes** | **Yes** | **Yes** (`M = 1..4` 1-pass; `M = 5..8` 2-pass) |
@@ -20,11 +20,11 @@ Overview of which GGML quantization types are supported by each execution path i
 
 ## Dispatch Rules
 - **Text Generation & MTP (`M = 1..8`, `dequant_backend = auto` / `triton`, CUDA `sm_61+`):**
-  1. `cuda_gemv.py` (NVRTC-compiled CUDA C++ `__dp4a` GEMV, CUDA Graph compatible).
-  2. Falls back to `triton_dequant.py` fused `M = 1` Triton GEMV if NVRTC is unavailable.
+  1. `kernels/cuda_gemv.py` (NVRTC-compiled CUDA C++ `__dp4a` GEMV, CUDA Graph compatible).
+  2. Falls back to `kernels/triton_dequant.py` fused `M = 1` Triton GEMV if NVRTC is unavailable.
   3. Falls back to dequantize + cuBLAS for unsupported qtypes.
 - **Text Encoding, Prefill & Diffusion (`M > 8`):**
-  - Uses `triton_dequant.py` on CUDA when `dequant_backend = auto` or `triton` (otherwise `dequant.py` PyTorch dequant), followed by cuBLAS matmul.
+  - Uses `kernels/triton_dequant.py` on CUDA when `dequant_backend = auto` or `triton` (otherwise `kernels/dequant.py` PyTorch dequant), followed by cuBLAS matmul.
   - All 7 Triton-supported qtypes (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q3_K`, `Q2_K`, `IQ4_XS`) dequantize **directly to the target compute dtype** (`fp32`, `bf16`, or `fp16`) in a single pass, avoiding an intermediate `fp16` buffer and second cast pass.
 - **MTP on GGUF:**
   - Enabled native MTP modes (e.g. `"auto"`) are currently overridden to `"3"` (`M = 4`) in `nodes.py` so K-quant models stay on the single-pass `BM = 4` path. Setting `mtp = False` remains disabled.
