@@ -31,6 +31,7 @@ class GGUFInt8KVCache(FixedKV):
     """
     key_scale: torch.Tensor = None
     value_scale: torch.Tensor = None
+    pad_offset: torch.Tensor = None
     is_first_layer: bool = False
 
     def state_tensors(self):
@@ -45,10 +46,13 @@ class GGUFInt8KVCache(FixedKV):
         # NOTE: Llama2_.forward calls `past_kv.prepare(seq_len)` on every layer
         # for FixedKV subclasses (outside CUDA graph capture). Only layer 0
         # updates the shared GPU position/seqlen counters, using self.index
-        # (matching FixedKVState.prepare) so it is idempotent and rollback-safe.
+        # minus per-batch prefill pad_offset so it is idempotent, rollback-safe,
+        # and preserves compacted valid lengths for padded batched prompts.
         if self.is_first_layer:
             self.position.fill_(self.index)
+            self.position.sub_(self.pad_offset)
             self.seqlen.fill_(self.index + num_tokens)
+            self.seqlen.sub_(self.pad_offset)
 
 
 def _patch_llama_attention_for_int8_kv(attn):
@@ -130,7 +134,10 @@ def _patch_llama_attention_for_int8_kv(attn):
                 indices = indices.view(batch_size, seq_length, 1, 1).expand_as(xk_bshd)
                 xk_write = xk_bshd.gather(1, indices)
                 xv_write = xv_bshd.gather(1, indices)
-                past_key_value.seqlen.copy_(valid.sum(dim=1))
+                if past_key_value.is_first_layer:
+                    valid_lens = valid.sum(dim=1)
+                    past_key_value.pad_offset.copy_(seq_length - valid_lens)
+                    past_key_value.seqlen.copy_(valid_lens)
 
             int8_kv_write_prefill(
                 xk_write, xv_write,
@@ -235,9 +242,10 @@ def patch_llama_int8_kv_cache(cond_stage_model, enabled=True):
                     and int8_kv_available(device)
                 ):
                     return fallback_fn(batch, capacity, device, dtype)
-                # Shared GPU position/seqlen counters (same pattern as FixedKV).
+                # Shared GPU position/seqlen/pad_offset counters (same pattern as FixedKV).
                 pos = torch.empty((batch,), device=device, dtype=torch.int64)
                 seqlen = torch.zeros((batch,), device=device, dtype=torch.int32)
+                pad_offset = torch.zeros((batch,), device=device, dtype=torch.int32)
                 c = model_inner.config
                 caches = []
                 for layer_idx in range(c.num_hidden_layers):
@@ -245,7 +253,7 @@ def patch_llama_int8_kv_cache(cond_stage_model, enabled=True):
                     val = torch.empty((batch, capacity, c.num_key_value_heads, c.head_dim), device="meta", dtype=torch.int8)
                     ks = torch.empty((batch, capacity, c.num_key_value_heads), device="meta", dtype=torch.float16)
                     vs = torch.empty((batch, capacity, c.num_key_value_heads), device="meta", dtype=torch.float16)
-                    caches.append(GGUFInt8KVCache(key, val, 0, pos, seqlen, ks, vs, is_first_layer=(layer_idx == 0)))
+                    caches.append(GGUFInt8KVCache(key, val, 0, pos, seqlen, ks, vs, pad_offset, is_first_layer=(layer_idx == 0)))
                 return KVCacheModel(caches)
             return _int8_init_kv_cache
 
@@ -262,8 +270,9 @@ def set_clip_kv_cache_dtype(cond_stage_model, dtype="default"):
     - `int8`:
       * Llama2_-based LLMs (Qwen3, Qwen3-VL, Qwen2.5, Llama 3, Mistral 3): enables our
         custom INT8 KVCacheModel + Triton FlashDecoding.
-      * Models with native ComfyUI Int8FixedKVCache (Qwen 3.5): sets
-        `comfy_attention.method = "comfy_kitchen_int8"` without requiring `--use-ck-attention`.
+      * Models with native ComfyUI Int8FixedKVCache (Qwen 3.5): patches
+        `kv_cache_type()` directly without requiring `--use-ck-attention`
+        (leaving CLIPTextEncode untouched).
     """
     enable_int8 = (dtype == "int8")
     patch_llama_int8_kv_cache(cond_stage_model, enabled=enable_int8)

@@ -2,6 +2,11 @@
 *.gguf
 *.safetensors
 tools/llama.cpp*
+tools/_tmp/
+llama.cpp/
+transformers/
+vllm-gguf-plugin/
+llama-b*-bin-*
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
