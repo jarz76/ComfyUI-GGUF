@@ -2,7 +2,7 @@
 
 This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, and reliable in modern ComfyUI — without modifying ComfyUI core or adding external dependencies.
 
-**Package layout:** `__init__.py` + `nodes.py` at root; pure math/GPU kernels in `kernels/` (`dequant.py`, `triton_dequant.py`, `cuda_gemv.py`); ComfyUI integration in `core/` (`ops.py`, `loader.py`).
+**Package layout:** `__init__.py` + `nodes.py` at root; pure math/GPU kernels in `kernels/` (`dequant.py`, `triton_dequant.py`, `cuda_gemv.py`, `int8_kv.py`); ComfyUI integration in `core/` (`ops.py`, `loader.py`, `kv_cache.py`).
 
 > **Why Text Encoders?** For multi-step DiTs, ComfyUI's native `int8` / `fp8` / `nvfp4` Tensor Core ops + `comfy_aimdo` dynamic VRAM already outperform pure-PyTorch GGUF dequantization. For **Text Encoders** (single forward pass per prompt, cached across runs), GGUF remains valuable for 4–6 bit disk/RAM/VRAM savings and day-1 ecosystem availability (Qwen3, UMT5-XXL, Gemma 2/3, Mistral 3) — once loading and memory bottlenecks are removed.
 
@@ -57,17 +57,32 @@ This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, 
   - `tools/inject_connector_gguf.py`: Surgically copies an existing quantized `.gguf` verbatim and appends `text_connector.*` tensors from `.safetensors` (no re-quantization, zero ComfyUI dependency).
   - `tools/convert_ph3_gguf.py`: End-to-end `llama.cpp` `convert_hf_to_gguf.py` + optional `llama-quantize` + automatic `text_connector.*` re-injection (works with stock `llama.cpp`, no patching required).
 
-### 7. Native Dynamic VRAM (`ModelPatcherDynamic` / `comfy_aimdo`), `fast_disk=True`, & Fused Triton Dequant (`ops.py`, `loader.py`, `triton_dequant.py`, `nodes.py`)
-- Registered `GGMLLayout(QuantizedLayout)` with `comfy.quant_ops.register_layout_class("GGMLLayout", GGMLLayout)` and `convert_sd_for_dynamic_vram()`, keeping unquantized `F32`/`F16`/`BF16` tensors as plain `torch.Tensor` and attaching `TensorFileSlice` (`tensor.data_offset` is already absolute) for `fast_disk=True` direct NVMe streaming into `aimdo` `HostBuffer`/VRAM.
-- Added optional fused `@triton.jit` dequant kernels (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `IQ4_XS`; `max_diff = 0.0` in fp32 vs PyTorch, 6–9× raw kernel speedup) and per-model `dequant_backend` (`auto`/`triton`/`pytorch`). Kept `Q8_0` on PyTorch `d * x` (avoids launch overhead on 1-op `Q8_0`).
-- Added `tools/strip_gguf_layers.py` (lossless trailing-layer / `output.weight` trimmer) and `tools/benchmark_te.py` (isolated-subprocess TE speed & accuracy benchmark).
+### 7. Native Dynamic VRAM (`ModelPatcherDynamic` / `comfy_aimdo`), `fast_disk=True`, Direct-Target-Dtype Triton Dequant, & `te_dtype` (`core/ops.py`, `core/loader.py`, `kernels/triton_dequant.py`, `nodes.py`)
+- Registered `GGMLLayout(QuantizedLayout)` with `comfy.quant_ops.register_layout_class("GGMLLayout", GGMLLayout)` and `convert_sd_for_dynamic_vram()`, keeping unquantized `F32`/`F16`/`BF16` tensors as plain `torch.Tensor` and attaching `TensorFileSlice` (`tensor.data_offset` is already absolute) for `fast_disk=True` direct NVMe streaming into `aimdo` `HostBuffer`/VRAM. Fixed latent double-transpose in `GGMLLayout.dequantize()` (`QuantizedTensor.dequantize()` already applies deferred `.t()`).
+- Added optional fused `@triton.jit` **direct-target-dtype** dequant kernels for all 7 Triton qtypes (`Q8_0`, `Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `IQ4_XS` — single-pass directly to `fp32`/`bf16`/`fp16`, eliminating intermediate `fp16` buffer and second cast; `max_diff = 0.0` vs PyTorch) and per-model `dequant_backend` (`auto`/`triton`/`pytorch`).
+- Added optional `te_dtype` (`default`/`bfloat16`/`float16`) to `CLIPLoaderGGUF`, covering both LLM (`transformer.forward` + `deepstack`) and `mmproj` vision encoder (`visual` + `fast_pos_embed_interpolate`), delivering **2.55× faster** warm 1,488-token MiniMax H3 VLM encoding (`8.90s → 3.49s`, `−44%` peak VRAM, `PSNR = 39.3 dB`).
+- Added `tools/strip_gguf_layers.py` (lossless trailing-layer / `output.weight` trimmer), `tools/benchmark_te.py`, `tools/benchmark_gemv_bw.py`, and `docs/quantization_support.md`.
 - **Result (RTX 3070 8 GB):** `Qwen3-4B-UD-Q4_K_XL.gguf` warm TE `0.196s` (faster than native CUDA INT8 `0.205s`); `Qwen3-VL-32B-pruned-Q4_K_M.gguf` warm TE `3.059s` (legacy) → `1.201s` (Dynamic + Triton + `fast_disk`, 2.55× faster).
 
-### 8. Zero-Dependency NVRTC CUDA `__dp4a` `M = 1` GEMV, Fused `logits()`, & CUDA Graphs (`cuda_gemv.py`, `ops.py`, `nodes.py`)
+### 8. Zero-Dependency NVRTC CUDA `__dp4a` `M = 1..8` GEMV, Fused `logits()`, Qwen 3.5 MTP, & CUDA Graphs (`kernels/cuda_gemv.py`, `core/ops.py`, `nodes.py`)
 - Enabled `Text Generate` under Dynamic VRAM (`--disable-dynamic-vram` legacy mode keeps the explicit `_unsupported_gguf_generate` guard).
-- Added self-contained NVRTC-compiled CUDA C++ `__dp4a` `M = 1` GEMV kernels (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`) using PyTorch's bundled `nvrtc64_*.dll` / `libnvrtc.so*` + system NVIDIA driver (`nvcuda.dll` / `libcuda.so.1`) via `ctypes` — zero `nvcc`, zero MSVC/gcc, ~110 ms compile, 100% CUDA Graph compatible, automatic fallback to Triton GEMV → PyTorch.
+- Added self-contained NVRTC-compiled CUDA C++ vectorized `__dp4a` **`M = 1..8`** GEMV kernels (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`) using PyTorch's bundled `nvrtc64_*.dll` / `libnvrtc.so*` + system NVIDIA driver (`nvcuda.dll` / `libcuda.so.1`) via `ctypes` — zero `nvcc`, zero MSVC/gcc, ~110 ms compile, 100% CUDA Graph compatible, automatic fallback to Triton GEMV → PyTorch.
+- Added **Qwen 3.5 GGUF MTP loading** (`core/loader.py`) and temporary GGUF MTP override to `"3"` (`M = 4`, optimal for single-pass `BM = 4` `__dp4a` kernels and lower draft `lm_head` overhead; `Qwen3.5-9B-UD-MTP-Q4_K_XL`: `61–80 tok/s`, `Qwen3.5-9B-MTP-Q8_0`: `15.2–20.1 tok/s`, **1.9×–2.4×** over `M = 1`).
 - Enabled ComfyUI's built-in `FixedKV` + `prefetch_dynamic_vbars` + `graph_dynamic_vbar_blocks` on `Llama2_`-based GGUF TEs (`_enable_llama_cuda_graphs`), routed `BaseGenerate.logits()` through fused `M = 1` GEMV (`_patch_gguf_logits`, eliminating 1.5–3.1 GB FP32 dequant spikes per token), and added `_patch_missing_mmproj_guard()` so passing an image without `mmproj` raises a clear `RuntimeError` instead of encoding zeros.
-- **Result (RTX 3070 8 GB):** `Qwen3-4B-UD-Q4_K_XL.gguf` `Text Generate` `2.7 tok/s` (PyTorch) → `35.1 tok/s` (Triton + CUDA Graphs) → **`97.2 tok/s` steady-state** (9.4× faster than native CUDA INT8 `10.3 tok/s`); `Qwen3-4B-UD-Q8_K_XL.gguf` **`63.8 tok/s`**; `Qwen3-VL-4B-Q4_K_M` **`93.1 it/s` peak**; `Qwen3.5-9B-UD-Q4_K_XL.gguf` **`52.0 it/s`**; `Qwen3.5-9B-Q8_0.gguf` **`7.63 it/s`** (matches native INT8 `mtp=False` `9.2 it/s` proportionally to file size).
+- **Result (RTX 3070 8 GB):** `Qwen3-4B-UD-Q4_K_XL.gguf` `Text Generate` `2.7 tok/s` (PyTorch) → `35.1 tok/s` (Triton + CUDA Graphs) → **`97.2 tok/s` steady-state** (9.4× faster than native CUDA INT8 `10.3 tok/s`); `Qwen3-4B-UD-Q8_K_XL.gguf` **`63.8 tok/s`**; `Qwen3-VL-4B-Q4_K_M` **`93.1 it/s` peak**; `Qwen3.5-9B-UD-MTP-Q4_K_XL.gguf` **`61–80 tok/s`** (`mtp="3"`); `Qwen3.5-9B-MTP-Q8_0.gguf` **`15.2–20.1 tok/s`** (`mtp="3"`).
+
+### 9. Opt-In `GGUF KV Cache` Node & Custom INT8 `KVCacheModel` (`kernels/int8_kv.py`, `core/kv_cache.py`, `nodes.py`)
+- **Why (ComfyUI Core Patch Tracked Here):** ComfyUI's built-in `Int8FixedKVCache` (`comfy_kitchen.int8_decode`) currently hardcodes `head_dim == 256` and is only wired into `Qwen35_` (requiring `--use-ck-attention`); all other `Llama2_`-based LLMs (`Qwen3`, `Qwen3-VL`, `Qwen2.5`, `Llama 3`, `Mistral 3`, mostly `head_dim = 128`) allocate unquantized BF16 `FixedKV` directly in PyTorch VRAM without `KVCacheModel`.
+- **Implementation (opt-in extra node, zero ComfyUI core edits):**
+  - `nodes.py` (`GGUFKVCache`, display title `"GGUF KV Cache"`, `CLIP → CLIP`, `dtype: ["default", "int8"]`):
+    - **Without this node** or with **`dtype = "default"`**: pure no-op (native ComfyUI KV cache unchanged; cleanly reverts if previously toggled to `"int8"` on the same CLIP).
+    - With **`dtype = "int8"`**: enables custom INT8 `KVCacheModel` on `Llama2_`-based LLMs and native `Int8FixedKVCache` (`comfy_attention.method = "comfy_kitchen_int8"`) on `Qwen 3.5` without needing `--use-ck-attention`.
+  - `kernels/int8_kv.py`: Pure PyTorch + Triton symmetric per-token per-head INT8 KV quantize/write kernels (prefill + CUDA-graphable decode) and fused INT8 online-softmax FlashDecoding supporting `head_dim in (64, 128, 256)` and GQA (`cos > 0.99995` vs BF16 `flash_attention_decode`, `1.27×–1.36×` faster at `seq = 129–2049`).
+  - `core/kv_cache.py`: `GGUFInt8KVCache(FixedKV)` registered with ComfyUI's `KVCacheModel` (`state_tensors()` for `key`, `value`, `key_scale`, `value_scale`), plus idempotent `set_clip_kv_cache_dtype()` / `patch_llama_int8_kv_cache()` patching `Llama2_.init_kv_cache`, `LlamaAttention.forward` (only when `isinstance(past_key_value, GGUFInt8KVCache)`; Text Encoding `past_key_value=None` is untouched), and forwarding `SDClipModel.model_state` into `BaseGenerate.generate()`.
+  - **Revisit / remove** if ComfyUI core extends `Int8FixedKVCache` + `KVCacheModel` to `Llama2_` / `head_dim = 128` in the future.
+- **Result (`Qwen3-4B-UD-Q8_K_XL.gguf`, RTX 3070 8 GB, greedy `do_sample=False`):**
+  - `KVCacheModel` Dynamic VRAM staged: **`24 MB`** (`max_len=256`), **`90 MB`** (`~650+256`), **`298 MB`** (`max_len=4096`, **−290 MB / −49%** vs ~588 MB BF16 KV); PyTorch peak alloc at `4096`: **`670.9 MiB → 82.6 MiB`**.
+  - `graph breaks: 0, rogues: 0`; decode speed at `4096`: **`56.34 tok/s`** avg (`~60 it/s` steady) vs **`57.01 tok/s`** BF16 (**0.99×**); first **115–168 greedy tokens match bit-for-bit** before expected INT8 tie-break.
 
 ---
 
@@ -117,15 +132,13 @@ This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, 
 
 1. **Optional `device` (`default` / `cpu`) input on GGUF CLIP loaders (`nodes.py`)**
    - Match core ComfyUI's `CLIPLoader` / `DualCLIPLoader` optional `device` widget so users can force a GGUF TE onto CPU and keep their diffusion model permanently resident in VRAM.
-2. **Native `ModelPatcherDynamic` / `comfy_aimdo` integration (`ops.py`, `nodes.py`)**
-   - Pick up where upstream PR #427 left off: expose GGUF weights via ComfyUI's `comfy.quant_ops.QuantizedTensor` / `QuantizedLayout` (or a `ModelPatcherDynamic` subclass with a fallback for older ComfyUI builds) so GGUF gets `aimdo` VBAR paging, pinned `HostBuffer` streaming, and async prefetching without modifying ComfyUI core.
-3. **Next-Gen TE Architectures (`loader.py`)**
-   - Add `gemma4` (and `qwen35` mmproj vision encoder if needed) once verified against real GGUF files and `llama.cpp`'s `convert_hf_to_gguf.py`.
+2. **Next-Gen TE Architectures (`core/loader.py`)**
+   - Add `gemma4` (and verify `qwen35` mmproj vision encoder on a real file) once checked against `llama.cpp`'s `convert_hf_to_gguf.py`.
    - Consider a safe fallback warning for unknown standard `blk.*` LLM architectures that match `LLAMA_SD_MAP`.
-4. **Mixed GGUF + Scaled FP8 in `DualCLIPLoaderGGUF` (`nodes.py`)**
+3. **Mixed GGUF + Scaled FP8 in `DualCLIPLoaderGGUF` (`nodes.py`)**
    - Remove the `NotImplementedError` when pairing a GGUF encoder (e.g. `t5xxl` Q4_K) with a scaled FP8 encoder (e.g. `clip_l` FP8) by scoping `GGMLOps` per sub-model instead of globally.
-5. **Optional `Text Generate` Support (low priority)**
-   - Only worthwhile if paired with fused CUDA/Triton GEMV dequant kernels; would also require handling `RMSNorm` (or keeping `F32`/`F16` weights as plain `torch.Tensor` instead of `GGMLTensor`) and `GGMLTensor.to(float_dtype)` for tied `lm_head` logits.
+4. **Legacy / Additional IQ Triton Dequant Kernels (`kernels/triton_dequant.py`)**
+   - Add Triton kernels for legacy quants (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`) and remaining `IQ*` formats if needed.
 
 ---
 

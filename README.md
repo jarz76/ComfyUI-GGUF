@@ -1,6 +1,9 @@
 # ComfyUI-GGUF
 GGUF Quantization support for native ComfyUI models
 
+> [!WARNING]
+> **Fork focus:** This fork is primarily focused on optimizing **GGUF Text Encoders (`CLIPTextEncode` / VLM `mmproj`)** and **LLM Text Generation (`Text Generate`, MTP, INT8 KV Cache)** in modern ComfyUI (Dynamic VRAM / `comfy_aimdo` + `comfy_kitchen`). Diffusion/UNet GGUF loaders are preserved for compatibility, but are not the main optimization target.
+
 This is currently very much WIP. These custom nodes provide support for model files stored in the GGUF format popularized by [llama.cpp](https://github.com/ggerganov/llama.cpp).
 
 While quantization wasn't feasible for regular UNET models (conv2d), transformer/DiT models such as flux seem less affected by quantization. This allows running it in much lower bits per weight variable bitrate quants on low-end GPUs. For further VRAM savings, a node to load a quantized version of the T5 text encoder is also included.
@@ -54,6 +57,7 @@ See the instructions in the [tools](https://github.com/city96/ComfyUI-GGUF/tree/
 - **`mmproj`**: `auto` by default, `none` to skip vision weights for text-to-image, or an explicit `.gguf` file.
 - **`dequant_backend`**: `auto` (uses Triton dequant + NVRTC CUDA `__dp4a` GEMV when available), `triton`, or `pytorch`.
 - **`te_dtype`**: `default` (ComfyUI's native `fp32` text encoding), `bfloat16`, or `float16`. Selecting `bfloat16` runs both the LLM and `mmproj` vision encoder in `bf16` (~2.5× faster warm encoding and ~37% lower peak VRAM on large VLMs, with visually near-identical image output vs `default`).
+- **`GGUF KV Cache` (optional node):** Connects `CLIP → CLIP` with `dtype = default` (no-op) or `int8` (~50% lower KV cache VRAM during `Text Generate`; `CLIPTextEncode` is untouched).
 
 > [!NOTE]
 > `Text Generate` / `TextGenerateV2` (including Qwen 3.5 MTP) is supported on GGUF CLIP loaders when ComfyUI Dynamic VRAM (`comfy_aimdo` + `comfy_kitchen`) is active. See [docs/quantization_support.md](docs/quantization_support.md) for the full quantization support matrix, dispatch rules, and `te_dtype` precision details.
