@@ -235,10 +235,13 @@ if TRITON_AVAILABLE:
         tl.store(out_ptr + b * so_b + h_q * so_h + offs_d * so_d, out.to(out_ptr.dtype.element_ty))
 
 
-def int8_kv_available(device: torch.device | None = None) -> bool:
+def int8_kv_available(device: torch.device | None = None, dtype: torch.dtype | None = None) -> bool:
     if not TRITON_AVAILABLE or not torch.cuda.is_available():
         return False
     if device is not None and device.type != "cuda":
+        return False
+    # Stage-1 Tensor Core tl.dot casts Q to FP16; keep FP32-only GPUs on ComfyUI's native FP32 KV path.
+    if dtype is not None and dtype not in (torch.bfloat16, torch.float16):
         return False
     return True
 
@@ -313,6 +316,8 @@ def int8_flash_decode(
     b, _s, h_q, head_dim = xq.shape
     capacity = key_q.shape[1]
     h_kv = key_q.shape[2]
+    if h_q % h_kv != 0:
+        raise ValueError(f"int8_flash_decode requires num_heads ({h_q}) divisible by num_kv_heads ({h_kv})")
     gqa_group = h_q // h_kv
     gqa_pad = max(16, 1 << (gqa_group - 1).bit_length())
     block_n = 64 if head_dim <= 128 else 32
