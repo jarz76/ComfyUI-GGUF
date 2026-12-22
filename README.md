@@ -50,10 +50,13 @@ See the instructions in the [tools](https://github.com/city96/ComfyUI-GGUF/tree/
 
 ## Supported Text Encoders (GGUF)
 
-`CLIPLoader (GGUF)` includes an optional `mmproj` selector (`auto` by default, `none` to skip vision weights for text-to-image, or an explicit `.gguf` file).
+`CLIPLoader (GGUF)` includes optional selectors for:
+- **`mmproj`**: `auto` by default, `none` to skip vision weights for text-to-image, or an explicit `.gguf` file.
+- **`dequant_backend`**: `auto` (uses Triton dequant + NVRTC CUDA `__dp4a` GEMV when available), `triton`, or `pytorch`.
+- **`te_dtype`**: `default` (ComfyUI's native `fp32` text encoding), `bfloat16`, or `float16`. Selecting `bfloat16` runs both the LLM and `mmproj` vision encoder in `bf16` (~2.5× faster warm encoding and ~37% lower peak VRAM on large VLMs, with visually near-identical image output vs `default`).
 
 > [!NOTE]
-> `Text Generate` / `TextGenerateV2` nodes are intentionally disabled on GGUF CLIP loaders (use native `.safetensors` models for multi-token text generation).
+> `Text Generate` / `TextGenerateV2` (including Qwen 3.5 MTP) is supported on GGUF CLIP loaders when ComfyUI Dynamic VRAM (`comfy_aimdo` + `comfy_kitchen`) is active. See [docs/quantization_support.md](docs/quantization_support.md) for the full quantization support matrix, dispatch rules, and `te_dtype` precision details.
 
 | Text Encoder | GGUF `arch` | ComfyUI Models | `mmproj` / Vision Status |
 |---|---|---|---|
