@@ -35,9 +35,14 @@ from ..kernels.int8_kv import (
 _ACTIVE_KV_DTYPE = contextvars.ContextVar("_gguf_kv_cache_dtype", default="default")
 _ACTIVE_KV_EPHEMERAL = contextvars.ContextVar("_gguf_kv_cache_ephemeral", default=False)
 
-# Thresholds for bypassing KVCacheModel staging on fresh single-turn calls.
+# Thresholds for bypassing KVCacheModel staging on fresh single-turn calls
+# (safe with CUDA graphs because BaseGenerate.generate() drops captured graphs
+# in its `finally: cleanup_prefetch_queues()` before the plain cache is freed).
 _PLAIN_INT8_KV_MAX_CAP = 1024
 _PLAIN_INT8_KV_MAX_BYTES = 96 * 1024 * 1024
+_PLAIN_INT8_KV_MED_MAX_CAP = 4096
+_PLAIN_INT8_KV_MED_MAX_BYTES = 384 * 1024 * 1024
+_PLAIN_INT8_KV_MIN_FREE_HEADROOM = 512 * 1024 * 1024
 
 
 @dataclass
@@ -306,24 +311,32 @@ def _install_llama_int8_kv_hooks(cond_stage_model):
                     return fallback_fn(batch, capacity, device, dtype)
 
                 ephemeral = _ACTIVE_KV_EPHEMERAL.get()
-                # Batched stateful multi-turn calls fall back to native BF16 FixedKV
-                # so padded batched continuation cannot hit uninitialized slots.
+                # Stateful multi-turn INT8 KV only supports B=1; raise explicitly rather
+                # than falling back to a plain BF16 cache that would silently drop `state`.
                 if batch > 1 and not ephemeral:
-                    return fallback_fn(batch, capacity, device, dtype)
+                    raise NotImplementedError(
+                        "ComfyUI-GGUF: Stateful multi-turn INT8 KV cache only supports batch size 1. "
+                        "Use dtype='default' (BF16) for batched stateful generation."
+                    )
 
                 pos = torch.empty((batch,), device=device, dtype=torch.int64)
                 seqlen = torch.zeros((batch,), device=device, dtype=torch.int32)
                 pad_offset = torch.zeros((batch,), device=device, dtype=torch.int32)
                 c = model_inner.config
 
-                # Plain GPU-resident caches for small fresh single-turn calls skip
+                # Plain GPU-resident caches for fresh single-turn calls skip
                 # KVCacheModel Dynamic VRAM staging (~0.35 s per generate() call).
+                # Small caches (<=1024 tok & <=96 MiB) always use plain tensors;
+                # medium caches (<=4096 tok & <=384 MiB) use plain tensors only when
+                # >=512 MiB of free VRAM remains after the cache allocation.
                 kv_bytes = c.num_hidden_layers * batch * capacity * c.num_key_value_heads * (2 * c.head_dim + 4)
-                use_plain_device = (
-                    ephemeral
-                    and capacity <= _PLAIN_INT8_KV_MAX_CAP
-                    and kv_bytes <= _PLAIN_INT8_KV_MAX_BYTES
-                )
+                use_plain_device = False
+                if ephemeral:
+                    if capacity <= _PLAIN_INT8_KV_MAX_CAP and kv_bytes <= _PLAIN_INT8_KV_MAX_BYTES:
+                        use_plain_device = True
+                    elif capacity <= _PLAIN_INT8_KV_MED_MAX_CAP and kv_bytes <= _PLAIN_INT8_KV_MED_MAX_BYTES:
+                        free_mem = comfy.model_management.get_free_memory(device)
+                        use_plain_device = free_mem >= (kv_bytes + _PLAIN_INT8_KV_MIN_FREE_HEADROOM)
                 tensor_device = device if use_plain_device else "meta"
 
                 caches = []
