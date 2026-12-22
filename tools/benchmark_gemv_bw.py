@@ -22,7 +22,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-import cuda_gemv
+from kernels import cuda_gemv
 
 DTYPE_MAP = {
     "bf16": torch.bfloat16,

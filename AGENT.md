@@ -2,6 +2,8 @@
 
 This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, and reliable in modern ComfyUI — without modifying ComfyUI core or adding external dependencies.
 
+**Package layout:** `__init__.py` + `nodes.py` at root; pure math/GPU kernels in `kernels/` (`dequant.py`, `triton_dequant.py`, `cuda_gemv.py`); ComfyUI integration in `core/` (`ops.py`, `loader.py`).
+
 > **Why Text Encoders?** For multi-step DiTs, ComfyUI's native `int8` / `fp8` / `nvfp4` Tensor Core ops + `comfy_aimdo` dynamic VRAM already outperform pure-PyTorch GGUF dequantization. For **Text Encoders** (single forward pass per prompt, cached across runs), GGUF remains valuable for 4–6 bit disk/RAM/VRAM savings and day-1 ecosystem availability (Qwen3, UMT5-XXL, Gemma 2/3, Mistral 3) — once loading and memory bottlenecks are removed.
 
 ---
