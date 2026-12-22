@@ -98,7 +98,8 @@ class FastGGUFReader(gguf.GGUFReader):
         return None
 
 IMG_ARCH_LIST = {"flux", "sd1", "sdxl", "sd3", "aura", "hidream", "cosmos", "ltxv", "hyvid", "wan", "lumina2", "qwen_image"}
-TXT_ARCH_LIST = {"t5", "t5encoder", "llama", "mistral3", "qwen2", "qwen2vl", "qwen3", "qwen3vl", "qwen35", "gemma2", "gemma3"}
+TTS_ARCH_LIST = {"qwen3_tts"}
+TXT_ARCH_LIST = {"t5", "t5encoder", "llama", "mistral3", "qwen2", "qwen2vl", "qwen3", "qwen3vl", "qwen35", "gemma2", "gemma3"} | TTS_ARCH_LIST
 VIS_TYPE_LIST = {"clip-vision", "mmproj"}
 
 def get_orig_shape(reader, tensor_name):
@@ -190,7 +191,7 @@ def gguf_sd_loader(path, handle_prefix="model.diffusion_model.", is_text_model=F
             raise ValueError(f"This gguf file is incompatible with llama.cpp!\nConsider using safetensors or a compatible gguf file\n({path})")
         compat = "sd.cpp" if arch_str is None else arch_str
         # import here to avoid changes to convert.py breaking regular models
-        from .tools.convert import detect_arch
+        from ..tools.convert import detect_arch
         try:
             arch_str = detect_arch(set(val[0] for val in tensors)).arch
         except Exception as e:
@@ -784,7 +785,7 @@ def gguf_gemma3_tokenizer_loader(path):
     del reader
     return torch.ByteTensor(list(spm.SerializeToString()))
 
-def gguf_clip_loader(path, mmproj_path=None):
+def gguf_clip_loader(path, mmproj_path=None, return_extra=False):
     sd, extra = gguf_sd_loader(path, is_text_model=True)
     arch = extra.get("arch_str", None)
     if arch in {"t5", "t5encoder"}:
@@ -821,4 +822,6 @@ def gguf_clip_loader(path, mmproj_path=None):
             sd.update(vsd)
     else:
         pass
+    if return_extra:
+        return sd, extra
     return sd

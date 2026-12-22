@@ -518,6 +518,7 @@ _DTYPE_TO_ID = {
 }
 
 # (m1_name, m4_name, m8_name_or_None, block_size, type_size)
+# K-quants/IQ4_XS stay on BM=4 (benchmarked BM=8 on sm_86: Q4_K regressed to 0.83-0.95x due to register pressure).
 _QTYPE_META = {
     gguf.GGMLQuantizationType.Q4_K: ("gemv_q4_k", "gemv_q4_k_m4", None, 256, 144),
     gguf.GGMLQuantizationType.Q5_K: ("gemv_q5_k", "gemv_q5_k_m4", None, 256, 176),
@@ -665,8 +666,8 @@ def _compile_for_device(device_idx):
         return None
 
 
-def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None):
-    """Fused NVRTC CUDA __dp4a M=1..8 GEMV for GGML quantized weights.
+def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None, max_m=8):
+    """Fused NVRTC CUDA __dp4a GEMV for GGML quantized weights (up to max_m rows, or unlimited when max_m is None).
 
     Returns output tensor matching x.shape[:-1] + (N,) and x.dtype, or None to
     fall back to Triton GEMV / PyTorch dequant.
@@ -684,7 +685,7 @@ def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None):
     if x.shape[-1] != K:
         return None
     M = x.numel() // K
-    if M < 1 or M > 8:
+    if M < 1 or (max_m is not None and M > max_m):
         return None
     m1_name, m4_name, m8_name, block_size, type_size = meta
     if K % block_size != 0:
@@ -708,15 +709,19 @@ def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None):
             bias = bias.to(dtype=x.dtype).contiguous()
         bias_ptr = bias.data_ptr()
 
-    # Choose BM tile size and chunk count (M=5..8 uses single m8 for Q8_0, two m4 slices otherwise)
+    # Choose BM tile size and chunk count (single-pass m1/m4/m8; chunked m8 for M>8 in CUDA-graphed decode)
     if M == 1:
         bm, n_chunks, kernel_name = 1, 1, m1_name
     elif M <= 4:
         bm, n_chunks, kernel_name = 4, 1, m4_name
     elif m8_name is not None:
-        bm, n_chunks, kernel_name = 8, 1, m8_name
+        bm = 8
+        n_chunks = (M + 7) // 8
+        kernel_name = m8_name
     else:
-        bm, n_chunks, kernel_name = 4, 2, m4_name
+        bm = 4
+        n_chunks = (M + 3) // 4
+        kernel_name = m4_name
 
     n_q8 = K // 32
     q8_buf = torch.empty(n_chunks * n_q8 * bm * 40, dtype=torch.uint8, device=x.device)

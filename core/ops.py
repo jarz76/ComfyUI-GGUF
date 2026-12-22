@@ -3,10 +3,15 @@ import dataclasses
 import gguf
 import torch
 import logging
+import threading
 
 import comfy.ops
 import comfy.lora
 import comfy.model_management
+try:
+    from comfy.model_prefetch import MALLOC_GRAPHS as _MALLOC_GRAPHS
+except Exception:
+    _MALLOC_GRAPHS = None
 from ..kernels.dequant import dequantize_tensor, dequantize, dequantize_functions, is_quantized, TRITON_AVAILABLE, _TRITON_DEQUANT_FUNCTIONS
 from ..kernels.triton_dequant import fused_ggml_gemv_triton
 from ..kernels.cuda_gemv import fused_ggml_gemv_cuda
@@ -85,16 +90,49 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
 
     register_layout_class("GGMLLayout", GGMLLayout)
 
-    def _fused_ggml_gemv(input_t, weight_t, bias=None):
+    def _fused_ggml_gemv(input_t, weight_t, bias=None, max_m=8):
         qdata = weight_t._qdata
         qtype = weight_t._params.tensor_type
         oshape = weight_t._params.orig_shape
         if weight_t._params.transposed:
             oshape = (oshape[1], oshape[0])
-        out = fused_ggml_gemv_cuda(input_t, qdata, qtype, oshape, bias=bias)
+        out = fused_ggml_gemv_cuda(input_t, qdata, qtype, oshape, bias=bias, max_m=max_m)
         if out is not None:
             return out
         return fused_ggml_gemv_triton(input_t, qdata, qtype, oshape, bias=bias)
+
+    def _in_cuda_graph_decode(tensor):
+        if not tensor.is_cuda:
+            return False
+        if _MALLOC_GRAPHS is not None:
+            graph = _MALLOC_GRAPHS.get(threading.get_ident())
+            if graph is not None and getattr(graph, "_comfy_active", False):
+                return True
+        if tensor.device.index == torch.cuda.current_device():
+            return torch.cuda.is_current_stream_capturing()
+        with torch.cuda.device(tensor.device):
+            return torch.cuda.is_current_stream_capturing()
+
+    # Measured RTX 3070 crossover where fused __dp4a GEMV beats eager Triton dequant + cuBLAS.
+    _EAGER_MAX_M_BY_QTYPE = {
+        gguf.GGMLQuantizationType.Q8_0: 32,
+        gguf.GGMLQuantizationType.Q4_K: 24,
+        gguf.GGMLQuantizationType.Q5_K: 24,
+        gguf.GGMLQuantizationType.IQ4_XS: 24,
+        gguf.GGMLQuantizationType.Q6_K: 16,
+    }
+
+    def _max_fused_gemv_m(tensor, qtype=None, batched_decode=False):
+        # Inside CUDA-graphed decode scopes (assumed to contain bounded-M decode work, not
+        # long prefills), dense BF16 weight dequantization permanently pins ~1.5 GB in the
+        # graph memory pool; stay on chunked zero-dequant fused __dp4a GEMV for any M.
+        # Eager calls stay at M<=8 for CLIPTextEncode bit-for-bit parity, while TTS models
+        # opt into the RTX 3070-derived per-qtype crossover for eager batched decode heads.
+        if _in_cuda_graph_decode(tensor):
+            return None
+        if batched_decode:
+            return _EAGER_MAX_M_BY_QTYPE.get(qtype, 8)
+        return 8
 
     def _try_ggml_linear(input_t, weight_t, bias_t=None):
         if (
@@ -102,7 +140,8 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
             and weight_t._layout_cls == "GGMLLayout"
             and weight_t._params.use_triton
         ):
-            out = _fused_ggml_gemv(input_t, weight_t, bias=bias_t)
+            max_m = _max_fused_gemv_m(input_t, weight_t._params.tensor_type)
+            out = _fused_ggml_gemv(input_t, weight_t, bias=bias_t, max_m=max_m)
             if out is not None:
                 return out
             # For huge vocab heads (e.g. MTP verify M=2..8 on 248k lm_head), run
@@ -427,28 +466,36 @@ class GGMLOps(comfy.ops.manual_cast):
             self.bias = None
             self.weight_comfy_model_dtype = dtype
             self.bias_comfy_model_dtype = dtype
+            self._gguf_batched_decode = False
 
         def forward_comfy_cast_weights(self, input):
             if (
                 input.shape[-1] == self.in_features
-                and 1 <= (input.numel() // self.in_features) <= 8
                 and _is_ggml_qt(self.weight)
                 and self.weight._params.use_triton
             ):
-                with comfy.ops.CastBiasWeightContext(
-                    self, input, dtype=self.weight.dtype, bias_dtype=input.dtype, offloadable=True
-                ) as (weight, bias):
-                    if _is_ggml_qt(weight):
-                        out = _fused_ggml_gemv(input, weight, bias=bias)
-                        if out is not None:
-                            return out
-                        weight = weight.to(dtype=input.dtype).dequantize()
-                    return torch.nn.functional.linear(input, weight, bias)
+                m = input.numel() // self.in_features
+                max_m = _max_fused_gemv_m(input, self.weight._params.tensor_type, batched_decode=self._gguf_batched_decode)
+                if m >= 1 and (max_m is None or m <= max_m):
+                    with comfy.ops.CastBiasWeightContext(
+                        self, input, dtype=self.weight.dtype, bias_dtype=input.dtype, offloadable=True
+                    ) as (weight, bias):
+                        if _is_ggml_qt(weight):
+                            out = _fused_ggml_gemv(input, weight, bias=bias, max_m=max_m)
+                            if out is not None:
+                                return out
+                            weight = weight.to(dtype=input.dtype).dequantize()
+                        return torch.nn.functional.linear(input, weight, bias)
             return super().forward_comfy_cast_weights(input)
 
         def forward_ggml_cast_weights(self, input):
             weight, bias = self.cast_bias_weight(input)
             return torch.nn.functional.linear(input, weight, bias)
+
+    class Conv1d(GGMLLayer, comfy.ops.manual_cast.Conv1d):
+        def forward_ggml_cast_weights(self, input):
+            weight, bias = self.cast_bias_weight(input)
+            return self._conv_forward(input, weight, bias)
 
     class Conv2d(GGMLLayer, comfy.ops.manual_cast.Conv2d):
         def forward_ggml_cast_weights(self, input):
@@ -563,6 +610,9 @@ class GGMLOps(comfy.ops.manual_cast):
 class GGMLOpsPyTorch(GGMLOps):
     """GGMLOps variant with Triton dequantization disabled per model."""
     class Linear(GGMLOps.Linear):
+        use_triton = False
+
+    class Conv1d(GGMLOps.Conv1d):
         use_triton = False
 
     class Conv2d(GGMLOps.Conv2d):

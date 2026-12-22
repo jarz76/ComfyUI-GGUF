@@ -20,6 +20,7 @@ GGUF CLIP instance. Revisit or remove if ComfyUI core extends Int8FixedKVCache
 and KVCacheModel to Llama2_ / head_dim=128 in the future.
 """
 import contextvars
+import logging
 from dataclasses import dataclass
 import torch
 
@@ -426,6 +427,15 @@ def apply_clip_kv_cache_dtype(clip, dtype="default"):
         return clip
 
     if dtype == "int8":
+        if getattr(clip.cond_stage_model, "_is_tts_model", False) or (
+            hasattr(clip.cond_stage_model, "generate_turns") and not hasattr(clip.cond_stage_model, "generate")
+        ):
+            logging.warning(
+                "ComfyUI-GGUF: GGUF KV Cache (int8) is only supported for Text Generate LLMs "
+                "(not TTS models such as %s); leaving CLIP unchanged.",
+                type(clip.cond_stage_model).__name__,
+            )
+            return clip
         _install_llama_int8_kv_hooks(clip.cond_stage_model)
         _install_qwen35_int8_kv_hooks(clip.cond_stage_model)
 
