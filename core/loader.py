@@ -98,7 +98,7 @@ class FastGGUFReader(gguf.GGUFReader):
         return None
 
 IMG_ARCH_LIST = {"flux", "sd1", "sdxl", "sd3", "aura", "hidream", "cosmos", "ltxv", "hyvid", "wan", "lumina2", "qwen_image"}
-TTS_ARCH_LIST = {"qwen3_tts"}
+TTS_ARCH_LIST = {"qwen3_tts", "vibevoice"}
 TXT_ARCH_LIST = {"t5", "t5encoder", "llama", "mistral3", "qwen2", "qwen2vl", "qwen3", "qwen3vl", "qwen35", "gemma2", "gemma3"} | TTS_ARCH_LIST
 VIS_TYPE_LIST = {"clip-vision", "mmproj"}
 
@@ -262,8 +262,18 @@ def gguf_sd_loader(path, handle_prefix="model.diffusion_model.", is_text_model=F
     # print loaded tensor type counts
     logging.info("gguf qtypes: " + ", ".join(f"{k} ({v})" for k, v in qtype_dict.items()))
 
-    # mark largest tensor for vram estimation (skip token_embd & output/lm_head on text models)
-    qsd = {k:v for k,v in state_dict.items() if is_quantized(v) and not (is_text_model and k in ("token_embd.weight", "output.weight"))}
+    # mark largest tensor for vram estimation (skip token_embd / embed_tokens / text_embedding & output/lm_head on text models)
+    qsd = {
+        k: v for k, v in state_dict.items()
+        if is_quantized(v)
+        and not (
+            is_text_model
+            and (
+                k in ("token_embd.weight", "output.weight")
+                or k.endswith((".embed_tokens.weight", ".text_embedding.weight"))
+            )
+        )
+    }
     if len(qsd) > 0:
         max_key = max(qsd.keys(), key=lambda k: qsd[k].numel())
         state_dict[max_key].is_largest_weight = True

@@ -505,8 +505,9 @@ class CLIPLoaderGGUF:
     def INPUT_TYPES(s):
         base = nodes.CLIPLoader.INPUT_TYPES()
         clip_types = list(base["required"]["type"][0])
-        if "qwen3_tts" not in clip_types:
-            clip_types.append("qwen3_tts")
+        for tts_type in ("qwen3_tts", "vibevoice"):
+            if tts_type not in clip_types:
+                clip_types.append(tts_type)
         return {
             "required": {
                 "clip_name": (s.get_filename_list(),),
