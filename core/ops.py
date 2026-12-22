@@ -122,14 +122,17 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
         gguf.GGMLQuantizationType.Q6_K: 16,
     }
 
-    def _max_fused_gemv_m(tensor, qtype=None):
+    def _max_fused_gemv_m(tensor, qtype=None, batched_decode=False):
         # Inside CUDA-graphed decode scopes (e.g. batched TTS), dense BF16 weight
         # dequantization permanently pins ~1.5 GB in the graph memory pool; stay on
-        # chunked zero-dequant fused __dp4a GEMV for any M. Eager calls use the
-        # measured per-qtype crossover against Triton dequant + cuBLAS.
+        # chunked zero-dequant fused __dp4a GEMV for any M. Eager calls stay at M<=8
+        # for CLIPTextEncode bit-for-bit parity, while TTS models opt into the measured
+        # per-qtype crossover for eager batched decode heads (e.g. CodePredictor lm_head).
         if _in_cuda_graph_decode(tensor):
             return None
-        return _EAGER_MAX_M_BY_QTYPE.get(qtype, 8)
+        if batched_decode:
+            return _EAGER_MAX_M_BY_QTYPE.get(qtype, 8)
+        return 8
 
     def _try_ggml_linear(input_t, weight_t, bias_t=None):
         if (
@@ -463,6 +466,7 @@ class GGMLOps(comfy.ops.manual_cast):
             self.bias = None
             self.weight_comfy_model_dtype = dtype
             self.bias_comfy_model_dtype = dtype
+            self._gguf_batched_decode = False
 
         def forward_comfy_cast_weights(self, input):
             if (
@@ -471,7 +475,7 @@ class GGMLOps(comfy.ops.manual_cast):
                 and self.weight._params.use_triton
             ):
                 m = input.numel() // self.in_features
-                max_m = _max_fused_gemv_m(input, self.weight._params.tensor_type)
+                max_m = _max_fused_gemv_m(input, self.weight._params.tensor_type, batched_decode=self._gguf_batched_decode)
                 if m >= 1 and (max_m is None or m <= max_m):
                     with comfy.ops.CastBiasWeightContext(
                         self, input, dtype=self.weight.dtype, bias_dtype=input.dtype, offloadable=True

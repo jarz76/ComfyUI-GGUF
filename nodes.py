@@ -475,6 +475,9 @@ def _load_tts_clip(arch, sd, metadata, model_options):
         clip = fn(sd, metadata=metadata, model_options=model_options)
         if clip is not None:
             clip.cond_stage_model._is_tts_model = True
+            for m in clip.cond_stage_model.modules():
+                if isinstance(m, GGMLOps.Linear):
+                    m._gguf_batched_decode = True
             return clip
     raise RuntimeError(
         f"ComfyUI-GGUF: Installed ComfyUI-TTS did not recognize '{arch}' GGUF state dict. "
