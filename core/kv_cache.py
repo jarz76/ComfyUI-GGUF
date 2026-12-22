@@ -427,7 +427,9 @@ def apply_clip_kv_cache_dtype(clip, dtype="default"):
         return clip
 
     if dtype == "int8":
-        if hasattr(clip.cond_stage_model, "generate_turns") and not hasattr(clip.cond_stage_model, "generate"):
+        if getattr(clip.cond_stage_model, "_is_tts_model", False) or (
+            hasattr(clip.cond_stage_model, "generate_turns") and not hasattr(clip.cond_stage_model, "generate")
+        ):
             logging.warning(
                 "ComfyUI-GGUF: GGUF KV Cache (int8) is only supported for Text Generate LLMs "
                 "(not TTS models such as %s); leaving CLIP unchanged.",

@@ -104,9 +104,32 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
     def _in_cuda_graph_decode(tensor):
         if not tensor.is_cuda:
             return False
-        if _MALLOC_GRAPHS is not None and threading.get_ident() in _MALLOC_GRAPHS:
-            return True
-        return torch.cuda.is_current_stream_capturing()
+        if _MALLOC_GRAPHS is not None:
+            graph = _MALLOC_GRAPHS.get(threading.get_ident())
+            if graph is not None and getattr(graph, "_comfy_active", False):
+                return True
+        if tensor.device.index == torch.cuda.current_device():
+            return torch.cuda.is_current_stream_capturing()
+        with torch.cuda.device(tensor.device):
+            return torch.cuda.is_current_stream_capturing()
+
+    # Measured RTX 3070 crossover where fused __dp4a GEMV beats eager Triton dequant + cuBLAS.
+    _EAGER_MAX_M_BY_QTYPE = {
+        gguf.GGMLQuantizationType.Q8_0: 32,
+        gguf.GGMLQuantizationType.Q4_K: 24,
+        gguf.GGMLQuantizationType.Q5_K: 24,
+        gguf.GGMLQuantizationType.IQ4_XS: 24,
+        gguf.GGMLQuantizationType.Q6_K: 16,
+    }
+
+    def _max_fused_gemv_m(tensor, qtype=None):
+        # Inside CUDA-graphed decode scopes (e.g. batched TTS), dense BF16 weight
+        # dequantization permanently pins ~1.5 GB in the graph memory pool; stay on
+        # chunked zero-dequant fused __dp4a GEMV for any M. Eager calls use the
+        # measured per-qtype crossover against Triton dequant + cuBLAS.
+        if _in_cuda_graph_decode(tensor):
+            return None
+        return _EAGER_MAX_M_BY_QTYPE.get(qtype, 8)
 
     def _try_ggml_linear(input_t, weight_t, bias_t=None):
         if (
@@ -114,7 +137,8 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
             and weight_t._layout_cls == "GGMLLayout"
             and weight_t._params.use_triton
         ):
-            out = _fused_ggml_gemv(input_t, weight_t, bias=bias_t)
+            max_m = _max_fused_gemv_m(input_t, weight_t._params.tensor_type)
+            out = _fused_ggml_gemv(input_t, weight_t, bias=bias_t, max_m=max_m)
             if out is not None:
                 return out
             # For huge vocab heads (e.g. MTP verify M=2..8 on 248k lm_head), run
@@ -447,11 +471,8 @@ class GGMLOps(comfy.ops.manual_cast):
                 and self.weight._params.use_triton
             ):
                 m = input.numel() // self.in_features
-                # Inside CUDA-graphed decode loops (e.g. batched TTS), dense BF16 weight
-                # dequantization permanently pins ~1.5 GB in the graph memory pool; stay on
-                # zero-dequant fused __dp4a GEMV up to M=32 while keeping eager prefill/TE at M<=8.
-                max_m = 32 if _in_cuda_graph_decode(input) else 8
-                if 1 <= m <= max_m:
+                max_m = _max_fused_gemv_m(input, self.weight._params.tensor_type)
+                if m >= 1 and (max_m is None or m <= max_m):
                     with comfy.ops.CastBiasWeightContext(
                         self, input, dtype=self.weight.dtype, bias_dtype=input.dtype, offloadable=True
                     ) as (weight, bias):

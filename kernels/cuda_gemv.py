@@ -667,7 +667,7 @@ def _compile_for_device(device_idx):
 
 
 def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None, max_m=8):
-    """Fused NVRTC CUDA __dp4a GEMV for GGML quantized weights (up to max_m rows).
+    """Fused NVRTC CUDA __dp4a GEMV for GGML quantized weights (up to max_m rows, or unlimited when max_m is None).
 
     Returns output tensor matching x.shape[:-1] + (N,) and x.dtype, or None to
     fall back to Triton GEMV / PyTorch dequant.
@@ -685,7 +685,7 @@ def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None, max_m=8):
     if x.shape[-1] != K:
         return None
     M = x.numel() // K
-    if M < 1 or M > max_m:
+    if M < 1 or (max_m is not None and M > max_m):
         return None
     m1_name, m4_name, m8_name, block_size, type_size = meta
     if K % block_size != 0:
