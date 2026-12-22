@@ -17,6 +17,7 @@ import folder_paths
 
 from .core.ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram, resolve_use_triton, get_ggml_ops, _is_ggml_qt, _fused_ggml_gemv, QuantizedTensor
 from .core.loader import gguf_sd_loader, gguf_clip_loader
+from .core.kv_cache import set_clip_kv_cache_dtype
 from .kernels.dequant import is_quantized, is_torch_compatible
 
 def update_folder_names_and_paths(key, targets=[]):
@@ -596,6 +597,38 @@ class QuadrupleCLIPLoaderGGUF(CLIPLoaderGGUF):
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
         return (self.load_patcher(clip_paths, clip_type, self.load_data(clip_paths)),)
 
+class GGUFKVCache:
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "clip": ("CLIP",),
+                "dtype": (["default", "int8"], {
+                    "default": "default",
+                    "tooltip": (
+                        "KV cache storage precision for Text Generate. "
+                        "default leaves ComfyUI's native KV cache unchanged (no-op). "
+                        "int8 halves KV cache VRAM (native Int8FixedKVCache on Qwen 3.5; "
+                        "custom INT8 KVCacheModel on Llama2-based LLMs such as Qwen 3 / Qwen 3-VL / Llama 3 / Mistral 3)."
+                    ),
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("CLIP",)
+    FUNCTION = "apply"
+    CATEGORY = "bootleg"
+    TITLE = "GGUF KV Cache"
+
+    def apply(self, clip, dtype="default"):
+        # Custom INT8 KVCacheModel patch (opt-in via this node; no-op when dtype='default').
+        if dtype == "default":
+            set_clip_kv_cache_dtype(clip.cond_stage_model, "default")
+            return (clip,)
+        clip_out = clip.clone()
+        set_clip_kv_cache_dtype(clip_out.cond_stage_model, dtype)
+        return (clip_out,)
+
 NODE_CLASS_MAPPINGS = {
     "UnetLoaderGGUF": UnetLoaderGGUF,
     "CLIPLoaderGGUF": CLIPLoaderGGUF,
@@ -603,5 +636,6 @@ NODE_CLASS_MAPPINGS = {
     "TripleCLIPLoaderGGUF": TripleCLIPLoaderGGUF,
     "QuadrupleCLIPLoaderGGUF": QuadrupleCLIPLoaderGGUF,
     "UnetLoaderGGUFAdvanced": UnetLoaderGGUFAdvanced,
+    "GGUFKVCache": GGUFKVCache,
 }
 
